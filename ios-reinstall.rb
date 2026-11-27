@@ -1,17 +1,6 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# ios-reinstall
-#   無料の Apple ID(Personal Team)で入れた自作 iOS アプリは、署名のプロファイルが7日で切れると起動できなくなる。
-#   iPhone が USB でつながっていて、期限が近いアプリがあれば、プロファイルを作り直して入れ直す。
-#   既定では残りが6日を切っていれば入れ直すので、毎日つなぐ習慣にすれば期限を気にしなくてよくなる。
-#   iPhone を USB でつなぐと、LaunchAgent から usb-trigger 経由で --on-connect 付きで起動される(setup.rb)。手で実行してもよい。
-#
-#   入れるのは手元の作業中のコードではなく、最新のリリース(タグ)。キャッシュに clone した別の作業ツリーで作る。
-#   入れ直しを始めるとターミナルのウインドウを開いて進み具合を出し、終わったら閉じる。
-#
-#   exit 0 = 何もしなかった・すべて成功 / 1 = 失敗したアプリがある / 2 = エラー
-
 require 'optparse'
 require 'json'
 require 'open3'
@@ -20,31 +9,25 @@ require 'fileutils'
 require 'time'
 require 'rbconfig'
 
-# launchd 配下では LANG が渡らず default_external が US-ASCII になり、日本語の出力で例外になるため固定する
 Encoding.default_external = Encoding::UTF_8
 $stdout.sync = true
 
-# リリース時はこことタグ(注釈付き・v なしの数字のみ)と CHANGELOG.md を揃える
 VERSION = '1.2.1'
 
 TOOL_ROOT    = File.expand_path(__dir__)
 CONFIG       = File.join(TOOL_ROOT, 'ios-reinstall.json')
 CACHE        = File.join(Dir.home, 'Library', 'Caches', 'ios-reinstall')
 PROGRESS     = File.join(CACHE, 'progress.log')
-# 警告・エラーが出たビルドの出力を、ビルドごとに1ファイルで残す場所(git 管理外)
 BUILD_LOGS   = File.join(TOOL_ROOT, 'error-log')
 PROFILES_DIR = File.join(Dir.home, 'Library', 'Developer', 'Xcode', 'UserData', 'Provisioning Profiles')
-# xcode-select が CommandLineTools を向いていても Xcode の xcodebuild / devicectl を使う
 ENV['DEVELOPER_DIR'] ||= '/Applications/Xcode.app/Contents/Developer'
 
 DAY          = 24 * 60 * 60
-# --on-connect のとき、つないだ iPhone が devicectl から見えるまで・ロックが外れるまで待つ長さ
 DEVICE_WAIT  = 30
 UNLOCK_WAIT  = 10 * 60
-# 進み具合のファイルの終わりの印。ターミナルで読んでいる側(--follow)はこの行で終わる
 PROGRESS_END = '__ios-reinstall-end__'
 
-$progress = nil # 入れ直している間だけ開いている、進み具合のファイル
+$progress = nil
 
 def emit(line)
   puts line
@@ -64,7 +47,6 @@ def applescript(script)
   output.strip
 end
 
-# 失敗したコマンドの出力を、あとからファイルに残せるように持たせておく
 class CommandFailed < StandardError
   attr_reader :output
 
@@ -74,7 +56,6 @@ class CommandFailed < StandardError
   end
 end
 
-# コマンドを実行し、失敗したら出力の末尾を付けて例外にする。stream: true なら出力をそのままログと進み具合にも流す
 def run!(*command, chdir: Dir.pwd, stream: false)
   output = +''
   status = Open3.popen2e(*command, chdir: chdir) do |_stdin, out, thread|
@@ -89,8 +70,6 @@ def run!(*command, chdir: Dir.pwd, stream: false)
   raise CommandFailed.new("#{command.first(3).join(' ')} に失敗しました:\n#{output.lines.last(30).join}", output)
 end
 
-# ビルドの出力に警告かエラーがあれば、出力全体をファイルに残してそのパスを返す。
-# 依存パッケージ(SourcePackages の下)の警告は直す対象ではないので数えない(毎回ファイルができてしまう)
 def save_build_log(name, tag, output)
   issues = output.lines.grep(/\b(warning|error):/).grep_v(%r{/SourcePackages/})
   return nil if issues.empty?
@@ -107,7 +86,6 @@ def build_log_text(build_log)
   "#{counts}。ログ: #{build_log[:path].sub(Dir.home, '~')}"
 end
 
-# devicectl の結果は JSON ファイルに書き出させて読むのが正式な使い方(標準出力の書式は保証されない)
 def devicectl(*args)
   Tempfile.create(['devicectl', '.json']) do |file|
     run!('xcrun', 'devicectl', *args, '--quiet', '--json-output', file.path)
@@ -115,8 +93,6 @@ def devicectl(*args)
   end
 end
 
-# .mobileprovision は署名(CMS)で包まれているが、中の plist は平文のまま入っている。
-# 日付やバイナリ(証明書)を含むので JSON には変換できない。必要な値だけ plutil -extract で取り出す
 def read_profile(path)
   data = File.binread(path)
   start = data.index('<?xml')
@@ -132,12 +108,9 @@ def read_profile(path)
   expiration = extract.call('ExpirationDate')
   return nil unless application_identifier && expiration
 
-  # 値は UTC で入っているので、通知やログに出すために手元の時刻にする
   { application_identifier: application_identifier, expires_at: Time.parse(expiration).localtime }
 end
 
-# Xcode が手元に持っているそのアプリのプロファイル。入れ直すたびに同じものが使われるので、
-# いちばん新しいものの期限を、いま iPhone に入っているアプリの期限とみなす
 def profiles_for(bundle_id)
   Dir.glob(File.join(PROFILES_DIR, '*.mobileprovision')).filter_map do |path|
     profile = read_profile(path)
@@ -150,7 +123,6 @@ end
 def bundle_id_of(app)
   return app['bundle_id'] if app['bundle_id']
 
-  # aozora・pixwash は署名の値を git 管理外の Config/Local.xcconfig に置いている
   local = File.join(app['project_dir'], 'Config', 'Local.xcconfig')
   File.exist?(local) && File.read(local)[/^\s*PRODUCT_BUNDLE_IDENTIFIER\s*=\s*(\S+)/, 1]
 end
@@ -162,7 +134,6 @@ def remaining_text(expires_at)
   days >= 1 ? "あと#{days.floor}日" : "あと#{((expires_at - Time.now) / 3600).ceil}時間"
 end
 
-# USB でつながっていて、ペアリング済みの iPhone(Wi-Fi 経由は遅く途中で切れやすいので使わない)
 def wired_devices
   devicectl('list', 'devices')['devices'].select do |device|
     connection = device['connectionProperties'] || {}
@@ -170,7 +141,6 @@ def wired_devices
   end
 end
 
-# つないだ直後は devicectl からまだ見えないことがあるので、見えるまで少し待つ
 def wait_for_devices
   deadline = Time.now + DEVICE_WAIT
   loop do
@@ -185,7 +155,6 @@ def unlocked?(device)
   !devicectl('device', 'info', 'lockState', '--device', device['identifier'])['passcodeRequired']
 end
 
-# 途中で外されると devicectl が失敗するので、そのときもあきらめる
 def wait_for_unlock(device)
   deadline = Time.now + UNLOCK_WAIT
   sleep 5 until unlocked?(device) || Time.now > deadline
@@ -194,8 +163,6 @@ rescue StandardError
   false
 end
 
-# ターミナルで新しいウインドウを開き、進み具合のファイルを --follow で読ませる。
-# 起動していなかったら起動して、最初に開くウインドウを使う(do script だけだと2枚開く)
 def open_progress_window
   FileUtils.mkdir_p(CACHE)
   $progress = File.open(PROGRESS, 'w')
@@ -218,8 +185,6 @@ def open_progress_window
   { id: id.to_i, was_running: was_running }
 end
 
-# 読んでいる側が終わってから閉じる(動いているうちに閉じると、ターミナルが確認を出す)。
-# ターミナルが起動していなかったなら、ターミナルごと終わらせる
 def close_progress_window(window, success)
   emit(success ? 'すべて終わりました。このウインドウは閉じます' : '失敗しました。ログ: ~/Library/Logs/ios-reinstall.log')
   $progress.puts(PROGRESS_END)
@@ -234,7 +199,6 @@ def close_progress_window(window, success)
   SCRIPT
 end
 
-# ターミナルのウインドウで、進み具合のファイルを終わりの印まで出し続ける
 def follow(path)
   buffer = +''
   File.open(path) do |file|
@@ -257,7 +221,6 @@ def installed?(device, bundle_id)
   devicectl('device', 'info', 'apps', '--device', device['identifier'], '--bundle-id', bundle_id)['apps'].any?
 end
 
-# 最新のタグをキャッシュの作業ツリーに取り出し、署名の設定を写して .xcodeproj を作る
 def prepare_source(app, name)
   source = File.join(CACHE, name)
   log "#{name}: 最新のタグを取り出しています"
@@ -267,7 +230,6 @@ def prepare_source(app, name)
   raise "#{name} にタグがありません" if tag.nil? || tag.empty?
 
   run!('git', '-C', source, 'checkout', '--quiet', '--detach', '--force', tag)
-  # 前回のビルド結果(build/)は残して、次のビルドを速くする
   run!('git', '-C', source, 'clean', '-fdxq', '-e', 'build')
   FileUtils.cp(File.join(app['project_dir'], 'Config', 'Local.xcconfig'), File.join(source, 'Config'))
   run!('xcodegen', 'generate', '--quiet', chdir: source)
@@ -278,7 +240,6 @@ end
 def reinstall(app, name, bundle_id, device)
   source, tag = prepare_source(app, name)
   scheme = app['scheme']
-  # 手元のプロファイルが残っていると、それがそのまま使われて期限が延びない。消せば Xcode が新しく作る
   profiles_for(bundle_id).each { |profile| File.delete(profile[:path]) }
   log "#{name}: ビルドしています(プロファイルも作り直します)"
   begin
@@ -313,10 +274,8 @@ end.parse!(ARGV)
 
 die("設定ファイルがありません: #{opts[:config]}(ios-reinstall.example.json を写して作る)") unless File.exist?(opts[:config])
 config = JSON.parse(File.read(opts[:config]))
-# 期限まで残りがこの日数を切っていたら入れ直す。既定の 6 は「毎日つなげば1日1回、新しい7日に延びる」
 threshold = (config['threshold_days'] || 6) * DAY
 
-# LaunchAgent の起動と手での実行が重ならないようにする
 FileUtils.mkdir_p(CACHE)
 lock = File.open(File.join(CACHE, 'lock'), File::RDWR | File::CREAT)
 exit 0 unless lock.flock(File::LOCK_EX | File::LOCK_NB)
@@ -354,7 +313,6 @@ devices.each do |device|
   unless unlocked?(device)
     names = targets.map { |target| "#{target[:name]}(#{target[:reason]})" }.join('・')
     notify("#{device_name} のロックを外すと、#{names} を入れ直します")
-    # つないだときにしか起動しないので、ロックが外れるまでここで待つ
     unless opts[:on_connect] && wait_for_unlock(device)
       log "#{device_name}: ロックが外れなかったので入れ直しません"
       next
@@ -373,7 +331,6 @@ devices.each do |device|
     rescue StandardError => e
       failed = true
       log "#{name}: #{e.message}"
-      # ビルドの失敗なら、そのビルドのログの場所が e.message に入っている
       notify("#{name} の入れ直しに失敗しました。#{e.message.start_with?('ビルドに失敗') ? e.message : 'ログ: ~/Library/Logs/ios-reinstall.log'}")
     end
   end
